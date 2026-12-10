@@ -380,19 +380,15 @@ vicStateMachine: process(clk)
 					when cycleChar =>
 						if rasterX(9 downto 3) = "0101000" then
 							if mode6569 = '1' or mode6572 = '1' then -- PAL/PAL-N
-							vicCycle <= cycleCalcSprites;
-						end if;
+								vicCycle <= cycleCalcSprites;
+							end if;
 							if mode6567R8  = '1' or mode6567old = '1' then -- New/Old NTSC
 								vicCycle <= cycleIdle1;
 							end if;
 						end if;
-					when cycleIdle1 =>
-						if mode6567R8  = '1' then
-							vicCycle <= cycleIdle2; -- New NTSC - 2 extra idle cycles (65 cycles/line)
-						else
-							vicCycle <= cycleCalcSprites; -- Old NTSC - 1 extra idle cycle (64 cycles/line)
-						end if;
-					when cycleIdle2 => vicCycle <= cycleCalcSprites;
+					-- NTSC adds an idle cycle before sprite 0; 6567R8 also adds one after sprite 7.
+					when cycleIdle1 => vicCycle <= cycleCalcSprites;
+					when cycleIdle2 => vicCycle <= cycleRefresh1;
 					when cycleCalcSprites => vicCycle <= cycleSpriteBa1;
 					when cycleSpriteBa1   => vicCycle <= cycleSpriteBa2;
 					when cycleSpriteBa2   => vicCycle <= cycleSpriteBa3;
@@ -408,6 +404,9 @@ vicStateMachine: process(clk)
 						vicCycle <= cycleSpriteA;
 						if sprite = 7 then
 							vicCycle <= cycleRefresh1;
+							if mode6567R8 = '1' then
+								vicCycle <= cycleIdle2;
+							end if;
 						end if;
 					when others =>
 						null;
@@ -438,7 +437,7 @@ vicStateMachine: process(clk)
 -- -----------------------------------------------------------------------
 	process(phi, vicCycle, sprite, shiftChars, idle,
 			VM, CB, ECM, BMM, nextChar, colCounter, rowCounter, MPtr, MCnt,
-			MDMA_next, refreshCounter)
+			MDMA_next, refreshCounter, mode6567R8)
 	begin
 		--
 		-- Default case ($3FFF fetches)
@@ -474,7 +473,9 @@ vicStateMachine: process(clk)
 				vicAddrLoc <= MPtr & MCnt(to_integer(sprite));
 			end if;
 		when others =>
-			if ECM = '1' then
+			-- 6567R8 idle slots read $3FFF, including in extended color mode.
+			if ECM = '1' and not (mode6567R8 = '1' and
+			   (vicCycle = cycleIdle2 or vicCycle = cycleCalcSprites)) then
 				vicAddrLoc(10 downto 9) <= "00";
 			end if;
 			if phi = '1' then
@@ -649,7 +650,7 @@ vicStateMachine: process(clk)
 				if sprite = 7 then
 					baSprite26 <= '1';
 				end if;
-				if vicCycle = cycleRefresh1 then
+				if vicCycle = cycleIdle2 or vicCycle = cycleRefresh1 then
 					baSprite37 <= '1';
 					baSpriteLast <= baSpriteLast and baSprite37;
 				end if;
@@ -658,7 +659,8 @@ vicStateMachine: process(clk)
 					baSpriteLast <= '1';
 				end if;
 
-				if MDMA_next(0) and (vicCycle = cycleCalcSprites) then
+				if MDMA_next(0) and
+				   (vicCycle = cycleCalcSprites or vicCycle = cycleSpriteBa1) then
 					baSprite04 <= '0';
 				end if;
 				if MDMA(1) and (vicCycle = cycleSpriteBa2) then
@@ -742,12 +744,10 @@ vicStateMachine: process(clk)
 					if badline then
 						rowCounter <= (others => '0');
 					end if;
-				when cycleSpriteA =>
-					-- 5. In the first phase of cycle 58, the VIC checks if RC=7. If so, the video
-					-- logic goes to idle state and VCBASE is loaded from VC (VC->VCBASE). If
-					-- the video logic is in display state afterwards (this is always the case
-					-- if there is a Bad Line Condition), RC is incremented.
-					if sprite = "000" then
+				when cycleSpriteBa2 | cycleSpriteA =>
+					-- RC/VCBASE update in cycle 58; 6567R8 sprite 0 starts one cycle later.
+					if (mode6567R8 = '1' and vicCycle = cycleSpriteBa2) or
+					   (mode6567R8 = '0' and vicCycle = cycleSpriteA and sprite = 0) then
 						if rowCounter = 7 then
 							colRestart <= colCounter;
 							idle <= '1';
@@ -759,7 +759,7 @@ vicStateMachine: process(clk)
 						end if;
 					end if;
 				when others =>
-					null;					
+					null;
 				end case;
 				if lastLineFlag then
 					-- 1. Once somewhere outside of the range of raster lines $30-$f7 (i.e.
@@ -781,7 +781,9 @@ vicStateMachine: process(clk)
 -- -----------------------------------------------------------------------
 -- X/Y Raster counter
 -- -----------------------------------------------------------------------
-cycleLast <= (vicCycle = cycleSpriteB) and (sprite = 2);
+-- 6567R8 starts the raster line with sprite 3's second data cycle.
+cycleLast <= (vicCycle = cycleSpriteA) and (sprite = 3) when mode6567R8 = '1' else
+             (vicCycle = cycleSpriteB) and (sprite = 2);
 rasterY_next <= (others => '0') when lastLineFlag else RasterY + 1;
 
 rasterCounters: process(clk, rasterX, rasterXDelay)
