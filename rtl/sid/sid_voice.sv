@@ -84,6 +84,7 @@ always @(posedge clock) begin
 	reg osc_edge;
 	reg [23:0] noise_age;
 	reg [22:0] lfsr_noise;
+	reg        lfsr_test;
 
 	if (reset) begin
 		saw_tri    <= 0;
@@ -91,6 +92,7 @@ always @(posedge clock) begin
 		noise      <= 0;
 		osc_edge   <= 0;
 		lfsr_noise <= '1;
+		lfsr_test  <= 0;
 		noise_age  <= 0;
 	end
 	else begin
@@ -103,16 +105,27 @@ always @(posedge clock) begin
 			pulse      <= (test_ctrl || (oscillator[23:12] >= pw));
 			noise      <= {lfsr_noise[20], lfsr_noise[18], lfsr_noise[14], lfsr_noise[11], lfsr_noise[9], lfsr_noise[5], lfsr_noise[2], lfsr_noise[0], 4'b0000};
 
+			// Hold test until the shift on its release (test_ctrl is already low by then):
+			// that shift feeds bit0 = (bit22 | test) ^ bit17 = ~bit17, which is what lets
+			// a zeroed LFSR recover.
+			if (test_ctrl) lfsr_test <= 1;
+
 			if (~clk) begin
-				if (noise_age >= (mode ? NOISE_TTL_8580 : NOISE_TTL_6581)) noise <= '1;
+				if (noise_age >= (mode ? NOISE_TTL_8580 : NOISE_TTL_6581)) begin
+					// Test bit held: the LFSR SRAM cells fade to 1.
+					noise      <= '1;
+					lfsr_noise <= '1;
+				end
 				else noise_age <= noise_age + 1'd1;
 			end
 			else begin
 				noise_age <= 0;
             if (clk & ~clk_d) begin
-					lfsr_noise <= {lfsr_noise[21:0], (reset | test_ctrl | lfsr_noise[22]) ^ lfsr_noise[17]};
+					lfsr_noise <= {lfsr_noise[21:0], (reset | lfsr_test | lfsr_noise[22]) ^ lfsr_noise[17]};
+					lfsr_test  <= 0;
 				end
-				else if (control[7] & |control[6:4]) begin
+				// No writeback while the test bit is set (clk lags test_ctrl by one tick).
+				else if (~test_ctrl & control[7] & |control[6:4]) begin
 					// Writeback to LFSR from combined waveforms when clk = 1.
 					// because LFSR output bits sit on common DAC input bus with outher waveform outputs
 					// and read back for LFSR shift, so any waveform output will be ANDed with LFSR.
