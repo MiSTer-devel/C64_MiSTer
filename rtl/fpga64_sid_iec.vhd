@@ -258,6 +258,9 @@ signal vicBus       : unsigned(7 downto 0);
 signal vicDi        : unsigned(7 downto 0);
 signal vicDiAec     : unsigned(7 downto 0);
 signal vicAddr      : unsigned(15 downto 0);
+signal vicAddrFrom  : unsigned(13 downto 0);
+signal vicAddrTo    : unsigned(13 downto 0);
+signal vicFetchMix  : std_logic;
 signal vicData      : unsigned(7 downto 0);
 signal lastVicDi    : unsigned(7 downto 0);
 signal vicAddr1514  : unsigned(1 downto 0);
@@ -470,6 +473,9 @@ port map (
 	cpuAddr => cpuAddr,
 	cpuData => cpuDo,
 	vicAddr => vicAddr,
+	vicAddrFrom => vicAddrFrom,
+	vicAddrTo => vicAddrTo,
+	vicFetchMix => vicFetchMix,
 	vicData => vicData,
 	sidData => sid_do,
 	colorData => colorData,
@@ -577,6 +583,9 @@ port map (
 	do => vicData,
 
 	vicAddr => vicAddr(13 downto 0),
+	vicAddrFrom => vicAddrFrom,
+	vicAddrTo => vicAddrTo,
+	vicFetchMix => vicFetchMix,
 	addrValid => aec,
 	
 	hsync => hSync,

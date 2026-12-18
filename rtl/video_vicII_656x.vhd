@@ -60,6 +60,11 @@ entity video_vicii_656x is
 		do: out unsigned(7 downto 0);
 
 		vicAddr: out unsigned(13 downto 0);
+		-- 6569 mixed g-access: addresses for the previous and current BMM
+		-- mode, valid when vicFetchMix = '1' (see fpga64_buslogic)
+		vicAddrFrom: out unsigned(13 downto 0);
+		vicAddrTo: out unsigned(13 downto 0);
+		vicFetchMix: out std_logic;
 		irq_n: out std_logic;
 
 		-- Video output
@@ -137,6 +142,8 @@ architecture rtl of video_vicii_656x is
 	-- mode
 	signal BMM: std_logic; -- Bitmap mode
 	signal BMMDelay: std_logic;
+	signal BMMPrev: std_logic; -- BMM as it was during the previous cycle's g-access
+	signal ECMPrev: std_logic; -- ECM as it was during the previous cycle's g-access
 	signal ECM: std_logic; -- Extended color mode
 	signal ECMDelay: std_logic;
 	signal MCM: std_logic; -- Multi color mode
@@ -173,6 +180,12 @@ architecture rtl of video_vicii_656x is
 -- Address generator
 	signal vicAddrReg : unsigned(13 downto 0);
 	signal vicAddrLoc : unsigned(13 downto 0);
+	signal vicAddrFromReg : unsigned(13 downto 0);
+	signal vicAddrFromLoc : unsigned(13 downto 0);
+	signal vicAddrToReg : unsigned(13 downto 0);
+	signal vicAddrToLoc : unsigned(13 downto 0);
+	signal fetchMixReg : std_logic;
+	signal fetchMixLoc : std_logic;
 
 -- Address counters
 	signal ColCounter: unsigned(9 downto 0) := (others => '0'); -- VC
@@ -277,6 +290,9 @@ begin
 -- -----------------------------------------------------------------------
 	ba <= baLoc;
 	vicAddr <= vicAddrReg when registeredAddress else vicAddrLoc;
+	vicAddrFrom <= vicAddrFromReg when registeredAddress else vicAddrFromLoc;
+	vicAddrTo <= vicAddrToReg when registeredAddress else vicAddrToLoc;
+	vicFetchMix <= fetchMixReg when registeredAddress else fetchMixLoc;
 	hSync <= hBlanking;
 	vSync <= vBlanking;
 	irq_n <= not IRQ;
@@ -436,31 +452,69 @@ vicStateMachine: process(clk)
 -- Address generator
 -- -----------------------------------------------------------------------
 	process(phi, vicCycle, sprite, shiftChars, idle,
-			VM, CB, ECM, BMM, nextChar, colCounter, rowCounter, MPtr, MCnt,
+			VM, CB, ECM, BMM, ECMPrev, BMMPrev, variant, nextChar, colCounter, rowCounter, MPtr, MCnt,
 			MDMA_next, refreshCounter, mode6567R8)
+		variable bitmapAddr : unsigned(13 downto 0);
+		variable charAddr : unsigned(13 downto 0);
 	begin
+		bitmapAddr := CB(13) & colCounter & rowCounter;
+		charAddr := CB & nextChar(7 downto 0) & rowCounter;
+
+		vicAddrFromLoc <= (others => '1');
+		vicAddrToLoc <= (others => '1');
+		fetchMixLoc <= '0';
+
 		--
 		-- Default case ($3FFF fetches)
 		vicAddrLoc <= (others => '1');
 		if (idle = '0')
 		and shiftChars then
-			if BMM = '1' then
-				vicAddrLoc <= CB(13) & colCounter & rowCounter;
+			-- 6569 (NMOS): the g-access uses the new mode immediately, but a BMM
+			-- bit that was set in the previous cycle still selects the bitmap
+			-- address (VICE: regs[0x11] | (reg11_delay & 0x20)).
+			if BMM = '1' or (BMMPrev = '1' and variant = "00") then
+				vicAddrLoc <= bitmapAddr;
 			else
-				vicAddrLoc <= CB & nextChar(7 downto 0) & rowCounter;
+				vicAddrLoc <= charAddr;
+			end if;
+
+			-- 6569 (NMOS): when BMM changes, a RAM -> char ROM switch makes the
+			-- char ROM see the low address byte of the previous mode. The bus
+			-- logic knows the bank/ROM mapping, so hand it both addresses.
+			if BMMPrev = '1' then
+				vicAddrFromLoc <= bitmapAddr;
+			else
+				vicAddrFromLoc <= charAddr;
+			end if;
+			if ECMPrev = '1' then
+				vicAddrFromLoc(10 downto 9) <= "00";
+			end if;
+			if BMM = '1' then
+				vicAddrToLoc <= bitmapAddr;
+			else
+				vicAddrToLoc <= charAddr;
+			end if;
+			if ECM = '1' then
+				vicAddrToLoc(10 downto 9) <= "00";
+			end if;
+			if variant = "00" and BMM /= BMMPrev and phi = '0' then
+				fetchMixLoc <= '1';
 			end if;
 		end if;
 
 		case vicCycle is
 		when cycleRefresh1 | cycleRefresh2 | cycleRefresh3 | cycleRefresh4 | cycleRefresh5 =>
+			fetchMixLoc <= '0';
 			if emulateRefresh then
 				vicAddrLoc <= "111111" & refreshCounter;
 			else
 				vicAddrLoc <= (others => '-');
 			end if;
 		when cycleSpriteBa1 | cycleSpriteBa2 | cycleSpriteBa3 =>
+			fetchMixLoc <= '0';
 			vicAddrLoc <= (others => '1');
 		when cycleSpriteA =>
+			fetchMixLoc <= '0';
 			if phi = '1' then
 				if MDMA_Next(to_integer(sprite)) then
 					vicAddrLoc <= MPtr & MCnt(to_integer(sprite));
@@ -469,6 +523,7 @@ vicStateMachine: process(clk)
 				vicAddrLoc <= VM & "1111111" & sprite;
 			end if;
 		when cycleSpriteB =>
+			fetchMixLoc <= '0';
 			if MDMA_Next(to_integer(sprite)) then
 				vicAddrLoc <= MPtr & MCnt(to_integer(sprite));
 			end if;
@@ -489,6 +544,27 @@ vicStateMachine: process(clk)
 	begin
 		if rising_edge(clk) then
 			vicAddrReg <= vicAddrLoc;
+			vicAddrFromReg <= vicAddrFromLoc;
+			vicAddrToReg <= vicAddrToLoc;
+			fetchMixReg <= fetchMixLoc;
+		end if;
+	end process;
+
+-- -----------------------------------------------------------------------
+-- Mode bits of the previous cycle (6569 g-access address quirk)
+-- -----------------------------------------------------------------------
+-- Sampled at the end of phi2. A $D011 write in phi2 of cycle N reaches
+-- BMM/ECM in phi1 of cycle N+1 (myWr_b), so during the g-access of cycle
+-- N+1 BMM/ECM hold the new value and BMMPrev/ECMPrev the old one.
+	process(clk)
+	begin
+		if rising_edge(clk) then
+			if phi = '1'
+			and enaData = '1'
+			and baSync = '0' then
+				BMMPrev <= BMM;
+				ECMPrev <= ECM;
+			end if;
 		end if;
 	end process;
 
