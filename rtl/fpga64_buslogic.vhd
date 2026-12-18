@@ -53,6 +53,10 @@ entity fpga64_buslogic is
 		cpuAddr     : in unsigned(15 downto 0);
 		cpuData     : in unsigned(7 downto 0);
 		vicAddr     : in unsigned(15 downto 0);
+		-- 6569 mixed g-access (see video_vicii_656x)
+		vicAddrFrom : in unsigned(13 downto 0) := (others => '1');
+		vicAddrTo   : in unsigned(13 downto 0) := (others => '1');
+		vicFetchMix : in std_logic := '0';
 		vicData     : in unsigned(7 downto 0);
 		sidData     : in unsigned(7 downto 0);
 		colorData   : in unsigned(3 downto 0);
@@ -115,6 +119,7 @@ architecture rtl of fpga64_buslogic is
 	signal cs_UMAXromHLoc : std_logic;
 	signal cs_UMAXnomapLoc: std_logic;
 	signal ultimax        : std_logic;
+	signal vicAddrEff     : unsigned(15 downto 0);
 
 	signal currentAddr    : unsigned(15 downto 0);
 	
@@ -253,7 +258,16 @@ begin
 
 	ultimax <= exrom and (not game);
 
-	process(cpuHasBus, cpuAddr, ultimax, cpuWe, bankSwitch, exrom, game, aec, vicAddr)
+	-- 6569 (NMOS) g-access quirk: when a BMM change switches the fetch from a
+	-- RAM address (previous mode) to a char ROM address (new mode), the char
+	-- ROM sees the low address byte of the previous mode and the upper bits
+	-- of the new mode. Mirrors VICE vicii_fetch_graphics() "6569 fetch magic".
+	vicAddrEff <= vicAddr(15 downto 14) & vicAddrTo(13 downto 8) & vicAddrFrom(7 downto 0)
+		when vicFetchMix = '1' and ultimax = '0' and vicAddr(14) = '0'
+		and vicAddrTo(13 downto 12) = "01" and vicAddrFrom(13 downto 12) /= "01"
+		else vicAddr;
+
+	process(cpuHasBus, cpuAddr, ultimax, cpuWe, bankSwitch, exrom, game, aec, vicAddrEff)
 	begin
 		currentAddr <= (others => '1');
 		systemWe <= '0';
@@ -357,14 +371,14 @@ begin
 		else
 			-- The VIC-II has the bus, but only when aec is asserted
 			if aec = '1' then
-				currentAddr <= vicAddr;
+				currentAddr <= vicAddrEff;
 			else
 				currentAddr <= cpuAddr;
 			end if;
 
-			if ultimax = '0' and vicAddr(14 downto 12)="001" then
+			if ultimax = '0' and vicAddrEff(14 downto 12)="001" then
 				vicCharLoc <= '1';
-			elsif ultimax = '1' and vicAddr(13 downto 12)="11" then
+			elsif ultimax = '1' and vicAddrEff(13 downto 12)="11" then
 				-- ultimax mode changes vic addressing - LCA 
 				cs_UMAXromHLoc <= '1';
 			else
